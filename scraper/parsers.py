@@ -7,7 +7,9 @@ from typing import Any
 
 from bs4 import BeautifulSoup, Tag
 
-ISSUE_HREF = re.compile(r"^/comics/(?P<code>[^/]+)/(?P<slug>[^/]+)(?:/(?P<number>\d+))?$")
+ISSUE_HREF = re.compile(
+    r"^/comics/(?P<code>[^/]+)/(?P<slug>[^/]+)(?:/(?P<number>\d+(?:\.\d+)?))?$"
+)
 EDITION_HREF = re.compile(r"^/ediciones/(?P<id>\d+)/(?P<slug>[^/]+)$")
 
 
@@ -23,6 +25,15 @@ def _parse_int(text: str | None) -> int | None:
 def _parse_decimal(text: str | None) -> float | None:
     match = re.search(r"\d+(?:[.,]\d+)?", text or "")
     return float(match.group().replace(",", ".")) if match else None
+
+
+def _parse_number(text: str | None) -> int | float | None:
+    """Issue numbers can be decimals (`#22.1`, `#5.5`)."""
+    match = re.search(r"\d+(?:\.\d+)?", text or "")
+    if not match:
+        return None
+    value = match.group()
+    return float(value) if "." in value else int(value)
 
 
 def _soup(html: str) -> BeautifulSoup:
@@ -114,7 +125,7 @@ def parse_edition(html: str, url: str) -> dict[str, Any] | None:
     soup = _soup(html)
     container = soup.select_one("div[data-item-type='edition'][data-item-id]")
     if container is None:
-        return None
+        return _parse_one_shot_edition(soup, url)
 
     header = container.select_one(".edition-header")
     publisher_link = container.select_one("p.publisher a[href^='/publisher/']")
@@ -168,6 +179,67 @@ def parse_edition(html: str, url: str) -> dict[str, Any] | None:
     }
 
 
+def _parse_one_shot_edition(soup: BeautifulSoup, url: str) -> dict[str, Any] | None:
+    """Some one-shot editions are served with the single-comic layout.
+
+    The page lives under /ediciones/ (allowed) even though its container says
+    `data-item-type='comic'`. We never follow the /comics/ link it shows; we
+    only record the edition and its single issue from this page.
+    """
+    outer = soup.select_one("div[data-item-type='comic'][data-item-id]")
+    detail = soup.select_one("div.comic-detail")
+    slug_match = re.search(r"/ediciones/(\d+)/([^/?#]+)", url)
+    if outer is None or detail is None or slug_match is None:
+        return None
+
+    publisher_link = detail.select_one("p.lang-pub a[href^='/publisher/']")
+    publisher_match = (
+        re.search(r"/publisher/(\d+)/([^/?#]+)", publisher_link.get("href", ""))
+        if publisher_link
+        else None
+    )
+    code = outer.get("data-item-id")
+    title = _clean(_text_of(detail, "h1")) or None
+    cover = detail.select_one("p.comic-cover img")
+    cover_url = cover.get("src") if cover else None
+    about_node = detail.select_one(".about-this-edition p")
+    synopsis_node = detail.select_one(".wiki-text p")
+    issue = None
+    if code:
+        issue = {
+            "code": code,
+            "edition_slug": slug_match.group(2),
+            "title": title,
+            "number": 1,
+            "cover_url": cover_url,
+        }
+    rating = detail.select_one("[itemprop='ratingValue']")
+    votes = detail.select_one("[itemprop='ratingCount']")
+
+    return {
+        "id": int(slug_match.group(1)),
+        "slug": slug_match.group(2),
+        "title": title,
+        "publisher_id": int(publisher_match.group(1)) if publisher_match else None,
+        "publisher_slug": publisher_match.group(2) if publisher_match else None,
+        "publisher_name": _clean(publisher_link.get_text()) if publisher_link else None,
+        "issue_count": 1,
+        "edition_type": _clean(_text_of(detail, "p.format")) or None,
+        "status": None,
+        "language": _clean(_text_of(detail, "[itemprop='inLanguage']")) or None,
+        "rating": _parse_decimal(rating.get_text()) if rating else None,
+        "votes": _parse_int(votes.get_text()) if votes else None,
+        "owners": None,
+        "cover_url": cover_url,
+        "about": _clean(about_node.get_text()) if about_node else None,
+        "synopsis": _clean(synopsis_node.get_text()) if synopsis_node else None,
+        "authors": _parse_authors(detail),
+        "issues": [issue] if issue else [],
+        "other_editions": [],
+        "url": url,
+    }
+
+
 def _parse_authors(container: Tag) -> list[dict[str, str]]:
     authors: list[dict[str, str]] = []
     heading = container.select_one("h3.autores")
@@ -200,7 +272,7 @@ def _parse_issue_links(container: Tag) -> list[dict[str, Any]]:
             {
                 "code": match.group("code"),
                 "edition_slug": match.group("slug"),
-                "number": int(match.group("number")) if match.group("number") else None,
+                "number": _parse_number(match.group("number")),
                 "title": _clean(anchor.get("title")) or None,
                 "cover_url": cover.get("src") if cover else None,
             }
@@ -265,7 +337,7 @@ def _parse_release_anchor(anchor: Tag, section: str | None) -> dict[str, Any] | 
     return {
         "code": match.group("code"),
         "edition_slug": match.group("slug"),
-        "number": number if number is not None else (int(match.group("number")) if match.group("number") else None),
+        "number": number if number is not None else _parse_number(match.group("number")),
         "title": name,
         "format": edition_format,
         "cover_url": cover.get("src") if cover else None,
@@ -287,6 +359,81 @@ def _split_release_label(label: str) -> tuple[str, str | None, int | None]:
         label = label[: format_match.start()].strip()
 
     return label, edition_format, number
+
+
+# ------------------------------------------------------------ profile series
+def parse_profile_series(html: str) -> dict[str, Any]:
+    """Parse the series cards on /{user}/collection and its PProfilePage pages.
+
+    Each card links to an edition the user owns at least one comic of. The
+    "Tiene N" link states how many, but it is absent for one-shot editions, so
+    `owned_count` may be None even though the series is in the collection.
+    """
+    soup = _soup(html)
+    rows: list[dict[str, Any]] = []
+    # The full page wraps the cards in ul.ct-edition-list; PProfilePage returns
+    # bare <li> fragments with no list element around them.
+    items = soup.select("ul.ct-edition-list li") or soup.select("li")
+    for item in items:
+        anchor = item.select_one("p.title a[href^='/ediciones/']") or item.select_one(
+            "a[href^='/ediciones/']"
+        )
+        if anchor is None:
+            continue
+        href = anchor.get("href", "").split("?", 1)[0]
+        match = EDITION_HREF.match(href)
+        if not match:
+            continue
+        cover = item.select_one("p.image img") or item.select_one("img")
+        span = item.select_one("p.title span")
+        rows.append(
+            {
+                "id": int(match.group("id")),
+                "slug": match.group("slug"),
+                "title": _clean(anchor.get_text()) or _clean(anchor.get("title")) or None,
+                "owned_count": _first_int(_clean(span.get_text()), r"Tiene\s+([\d.]+)") if span else None,
+                "cover_url": cover.get("src") if cover else None,
+                "url": href,
+            }
+        )
+
+    next_page = _parse_int(_hidden_value(soup, "hdNextPage"))
+    mode = _parse_int(_hidden_value(soup, "hdMode"))
+    return {"series": _dedupe_by_id(rows), "next_page": next_page, "mode": mode if mode is not None else 0}
+
+
+def _hidden_value(soup: BeautifulSoup, element_id: str) -> str | None:
+    node = soup.select_one(f"input#{element_id}")
+    return node.get("value") if node else None
+
+
+# ------------------------------------------------------------ profile comics
+def parse_profile_comics(html: str) -> list[dict[str, Any]]:
+    """Parse the owned-comic cards returned by /pwkws.asmx/EditionPage."""
+    soup = _soup(html)
+    rows: list[dict[str, Any]] = []
+    for anchor in soup.select("a[href^='/comics/']"):
+        match = ISSUE_HREF.match(anchor.get("href", "").split("?", 1)[0])
+        if not match:
+            continue
+        cover = anchor.select_one("img")
+        series = anchor.select_one("strong")
+        subtitle = anchor.select_one("span.title")
+        number = _parse_number(match.group("number"))
+        if number is None:
+            number = _parse_number(_text_of(anchor, ".issue-number"))
+        rows.append(
+            {
+                "code": match.group("code"),
+                "comic_slug": match.group("slug"),
+                "series_title": _clean(series.get_text()) if series else None,
+                "title": _clean(subtitle.get_text()) if subtitle else None,
+                "number": number,
+                "cover_url": cover.get("src") if cover else None,
+                "url": anchor.get("href"),
+            }
+        )
+    return list({row["code"]: row for row in rows}.values())
 
 
 # ------------------------------------------------------------------- explore
