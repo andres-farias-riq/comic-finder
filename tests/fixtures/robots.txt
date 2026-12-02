@@ -1,0 +1,9 @@
+User-agent: *
+Disallow: /editcomic.aspx
+Disallow: /editedition.aspx
+Disallow: /p/tos
+Disallow: /p/privacy
+Disallow: /p/cookies
+Disallow: /p/ncopyright
+Disallow: /p/conditions_raffle
+Disallow: /comics/
