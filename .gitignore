@@ -28,3 +28,8 @@ bin/
 
 ### Mac OS ###
 .DS_Store
+### Python scraper ###
+.venv/
+__pycache__/
+.pytest_cache/
+data/
