@@ -132,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     export = sub.add_parser("export", help="dump the database to JSON")
     export.add_argument("output", nargs="?", default="data/export.json")
 
+    openapi = sub.add_parser("openapi", help="write the API's OpenAPI document")
+    openapi.add_argument("output", nargs="?", default="docs/openapi.json")
+
     api = sub.add_parser("api", help="serve the read-only local API (no scraping)")
     api.add_argument("--host", default=config.API_HOST,
                      help=f"bind address (default: {config.API_HOST})")
@@ -274,6 +277,15 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             log_level="warning" if args.quiet else "info",
         )
+        return 0
+
+    if args.command == "openapi":
+        from .api import openapi_document
+
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(openapi_document(), encoding="utf-8")
+        log(f"wrote {output}")
         return 0
 
     store = Store(args.db)

@@ -20,6 +20,7 @@ python3 -m venv .venv
 .venv/bin/python -m scraper --help                                 # CLI
 .venv/bin/python -m scraper --polite publisher 2 norma_editorial --with-editions --max-editions 200
 .venv/bin/python -m scraper api                                    # http://127.0.0.1:8000/docs
+.venv/bin/python -m scraper openapi                                # regenerate docs/openapi.json
 ```
 
 There is no build step and no linter or formatter configured.
@@ -54,6 +55,10 @@ Scrape path: `cli.py` → `crawler.py` → `fetcher.py` (+ `robots.py`) → `par
 **Linking.** Numeric ids are primary keys; slugs can change. Releases from `/newtitles` have no edition id and are attached afterwards by `Store.link_issues_by_slug()` (only when the slug is unambiguous), called at the end of each crawl in `cli.py`.
 
 **Covers.** Files are `data/images/<size>/<code>.<ext>`, `code` being the identifier shared with the DB. Catalogue covers are recorded in `collection_images` under the pseudo-profile `catalog`; the API also finds files on disk that have no row.
+
+## API contract
+
+`docs/openapi.json` is the contract; read it to consume the API. It is generated from `api.py` and `schemas.py`: after changing either (or fields in `queries.py`), regenerate it, or `tests/test_openapi.py` fails. Responses are filtered through the models in `schemas.py`, so a new field in `queries.py` is silently dropped until it is added there.
 
 ## Gotchas
 

@@ -174,6 +174,14 @@ responde 404 con los tamaños que sí existen; no redirige al CDN.
 
 Documentación interactiva (OpenAPI): http://127.0.0.1:8000/docs
 
+El contrato completo (campos, tipos, errores y autenticación) está en
+[`docs/openapi.json`](docs/openapi.json), legible sin levantar el servidor. Se genera desde
+`scraper/api.py` y `scraper/schemas.py`; no lo edites a mano. Tras cambiar la API:
+
+```bash
+.venv/bin/python -m scraper openapi
+```
+
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET | `/api/v1/health` | Estado y conteos de la base |
@@ -283,6 +291,7 @@ scraper/
   crawler.py    # orquestación
   queries.py    # modelos de lectura de la API (solo datos locales)
   api.py        # FastAPI de solo lectura + portadas locales
+  schemas.py    # modelos de respuesta (fuente de docs/openapi.json)
   cli.py        # python -m scraper
 tests/
   test_parsers.py
@@ -290,4 +299,5 @@ tests/
   test_fetcher.py
   test_images.py
   test_api.py
+  test_openapi.py
 ```

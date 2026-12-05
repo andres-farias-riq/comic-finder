@@ -7,19 +7,90 @@ not been downloaded, it does not exist for the API: the cover endpoint answers
 
 from __future__ import annotations
 
+import json
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from . import config, queries
+from . import config, queries, schemas
 from .db import Store
 from .images import SAFE_NAME
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+DESCRIPTION = """\
+Read-only access to a local comic catalogue and its downloaded covers.
+No Whakoom URLs are exposed and no requests are made to Whakoom.
+
+* **Partial data.** Only what has been crawled is stored. A series can declare
+  more issues (`issue_count`) than the comics listed, and a 404 means "not stored
+  locally", not "does not exist".
+* **Covers** exist only if downloaded. Check `cover.url` before requesting one.
+* **Identifiers.** Comics use a string `code`; series (`edition_id`) and
+  publishers use integers.
+* **Auth** is off unless the server was started with an API key; then send
+  `Authorization: Bearer <key>` on everything under `/api/v1/` except health.
+* **Errors** are `{"error": {"code", "message"}}`, except parameter validation
+  (422), which uses the FastAPI `detail` format.
+"""
+
+BATCH_SCHEMA = {
+    "properties": {
+        "codes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Comic codes; blanks and duplicates are ignored",
+        }
+    },
+    "required": ["codes"],
+    "examples": [{"codes": ["AAA1", "BBB2"]}],
+}
+
+
+def _errors(*statuses: int) -> dict[int | str, dict[str, Any]]:
+    return {status: {"model": schemas.ErrorResponse} for status in statuses}
+
+
+def _add_bearer_auth(app: FastAPI) -> None:
+    """Document the optional API key; the middleware is what enforces it."""
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=app.description,
+            routes=app.routes,
+        )
+        schema["components"]["securitySchemes"] = {
+            "bearerAuth": {"type": "http", "scheme": "bearer"}
+        }
+        for path, operations in schema["paths"].items():
+            if path == "/api/v1/health":
+                continue
+            for operation in operations.values():
+                # The empty requirement means "no auth" is also valid.
+                operation["security"] = [{}, {"bearerAuth": []}]
+                operation["responses"]["401"] = {
+                    "description": "Missing or invalid API key",
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                        }
+                    },
+                }
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = openapi
 
 
 class ApiError(Exception):
@@ -87,10 +158,7 @@ def create_app(
     app = FastAPI(
         title="comic-finder API",
         version="1.0.0",
-        description=(
-            "Read-only access to the local comic catalogue and downloaded covers. "
-            "No Whakoom URLs are exposed and no requests are made to Whakoom."
-        ),
+        description=DESCRIPTION,
     )
     app.state.db_path = Path(db_path)
     app.state.images_dir = Path(images_dir)
@@ -137,24 +205,48 @@ def create_app(
         finally:
             store.close()
 
-    @app.get("/api/v1/health", summary="Server and database status")
+    @app.get(
+        "/api/v1/health",
+        summary="Server and database status",
+        response_model=schemas.Health,
+        response_model_exclude_unset=True,
+    )
     def health(store: Store = Depends(get_store)) -> dict[str, Any]:
         return {"status": "ok", "counts": store.stats()}
 
-    @app.get("/api/v1/comics/{code}", summary="One comic with all local data")
+    @app.get(
+        "/api/v1/comics/{code}",
+        summary="One comic with all local data",
+        response_model=schemas.Comic,
+        response_model_exclude_unset=True,
+        responses=_errors(404),
+    )
     def get_comic(code: str, store: Store = Depends(get_store)) -> dict[str, Any]:
         payload = queries.comic_payload(store, code, images_dir=app.state.images_dir)
         if payload is None:
             raise ApiError(404, "not_found", f"comic {code!r} is not stored")
         return payload
 
-    @app.get("/api/v1/comics", summary="Search and filter comics")
+    @app.get(
+        "/api/v1/comics",
+        summary="Search and filter comics",
+        response_model=schemas.ComicPage,
+        response_model_exclude_unset=True,
+    )
     def list_comics(
         request: Request,
-        q: str | None = None,
+        q: str | None = Query(
+            None,
+            description="Case-insensitive substring of the code, comic title or series "
+            "slug (owned comics: also the series title shown in the collection)",
+        ),
         edition_id: int | None = None,
         publisher_id: int | None = None,
-        profile: str | None = None,
+        profile: str | None = Query(
+            None,
+            description="Compute `owned` against this profile only. Does not hide other "
+            "comics; combine with `owned=true` for that.",
+        ),
         owned: bool | None = None,
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
@@ -171,9 +263,16 @@ def create_app(
         )
         return _page(items, page, page_size, request)
 
-    @app.post("/api/v1/comics/batch", summary="Fetch several comics by code")
+    @app.post(
+        "/api/v1/comics/batch",
+        summary="Fetch several comics by code",
+        response_model=schemas.BatchResponse,
+        response_model_exclude_unset=True,
+        responses=_errors(400),
+    )
     def batch_comics(
-        payload: dict[str, Any], store: Store = Depends(get_store)
+        payload: Annotated[dict[str, Any], Body(json_schema_extra=BATCH_SCHEMA)],
+        store: Store = Depends(get_store),
     ) -> dict[str, Any]:
         raw_codes = payload.get("codes")
         if not isinstance(raw_codes, list) or not all(
@@ -196,7 +295,13 @@ def create_app(
                 items.append(comic)
         return {"items": items, "missing": missing}
 
-    @app.get("/api/v1/editions/{edition_id}", summary="A series/edition and its comics")
+    @app.get(
+        "/api/v1/editions/{edition_id}",
+        summary="A series/edition and its comics",
+        response_model=schemas.Edition,
+        response_model_exclude_unset=True,
+        responses=_errors(404),
+    )
     def get_edition(
         edition_id: int, store: Store = Depends(get_store)
     ) -> dict[str, Any]:
@@ -207,7 +312,13 @@ def create_app(
             raise ApiError(404, "not_found", f"edition {edition_id} is not stored")
         return payload
 
-    @app.get("/api/v1/publishers/{publisher_id}", summary="A publisher and its editions")
+    @app.get(
+        "/api/v1/publishers/{publisher_id}",
+        summary="A publisher and its editions",
+        response_model=schemas.PublisherDetail,
+        response_model_exclude_unset=True,
+        responses=_errors(404),
+    )
     def get_publisher(
         publisher_id: int, store: Store = Depends(get_store)
     ) -> dict[str, Any]:
@@ -216,14 +327,25 @@ def create_app(
             raise ApiError(404, "not_found", f"publisher {publisher_id} is not stored")
         return payload
 
-    @app.get("/api/v1/collection", summary="Series stored for a profile")
+    @app.get(
+        "/api/v1/collection",
+        summary="Series stored for a profile",
+        response_model=schemas.Collection,
+        response_model_exclude_unset=True,
+        description="An unknown profile returns an empty list, not a 404.",
+    )
     def get_collection(
         profile: str, store: Store = Depends(get_store)
     ) -> dict[str, Any]:
         series = queries.collection_series(store, profile)
         return {"profile": profile, "total": len(series), "series": series}
 
-    @app.get("/api/v1/collection/comics", summary="Comics owned by a profile")
+    @app.get(
+        "/api/v1/collection/comics",
+        summary="Comics owned by a profile",
+        response_model=schemas.CollectionComicPage,
+        response_model_exclude_unset=True,
+    )
     def get_collection_comics(
         request: Request,
         profile: str,
@@ -238,11 +360,27 @@ def create_app(
         result["profile"] = profile
         return result
 
-    @app.get("/api/v1/comics/{code}/cover", summary="Local cover image")
+    @app.get(
+        "/api/v1/comics/{code}/cover",
+        summary="Local cover image",
+        description="Without `size`, serves the largest one. Supports `If-None-Match`.",
+        response_class=Response,
+        responses={
+            200: {
+                "description": "The image",
+                "content": {
+                    media: {"schema": {"type": "string", "format": "binary"}}
+                    for media in ("image/jpeg", "image/png", "image/webp")
+                },
+            },
+            304: {"description": "Not modified"},
+            **_errors(404),
+        },
+    )
     def get_cover(
         request: Request,
         code: str,
-        size: str | None = None,
+        size: str | None = Query(None, description="large, medium, small or thumb"),
         store: Store = Depends(get_store),
     ):
         rows = store.conn.execute(
@@ -291,4 +429,12 @@ def create_app(
     def root() -> dict[str, str]:
         return {"api": "/api/v1", "docs": "/docs", "health": "/api/v1/health"}
 
+    _add_bearer_auth(app)
     return app
+
+
+def openapi_document() -> str:
+    """The text of docs/openapi.json. Does not touch the database."""
+    schema = dict(create_app().openapi())
+    schema["servers"] = [{"url": "http://127.0.0.1:8000"}]
+    return json.dumps(schema, ensure_ascii=False, indent=2) + "\n"
